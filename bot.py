@@ -1,4 +1,6 @@
 import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import yfinance as yf
 import requests
 
@@ -62,6 +64,15 @@ def analizar_mercado(nombre, simbolo, valor_pip, decimales, sl_pips):
         )
 
 if __name__ == "__main__":
-    enviar_telegram("Bot activo en GitHub Actions: revisión M15 completada.")
+    ahora_col = datetime.now(ZoneInfo("America/Bogota"))
+
+    # Aviso diario de estado entre las 8:00 y las 8:14 a.m. (hora Colombia)
+    if ahora_col.hour == 8 and ahora_col.minute < 15:
+        enviar_telegram(
+            f"✅ *Bot activo y vigilando mercados*\n"
+            f"• Fecha: `{ahora_col.strftime('%Y-%m-%d %H:%M')}` (COL)\n"
+            f"• Activos: Oro, EUR/USD, Nasdaq y Bitcoin"
+        )
+
     for nombre, (simbolo, valor_pip, decimales, sl_pips) in MERCADOS.items():
         analizar_mercado(nombre, simbolo, valor_pip, decimales, sl_pips)
