@@ -62,5 +62,6 @@ def analizar_mercado(nombre, simbolo, valor_pip, decimales, sl_pips):
         )
 
 if __name__ == "__main__":
+    enviar_telegram("Bot activo en GitHub Actions: revisión M15 completada.")
     for nombre, (simbolo, valor_pip, decimales, sl_pips) in MERCADOS.items():
         analizar_mercado(nombre, simbolo, valor_pip, decimales, sl_pips)
