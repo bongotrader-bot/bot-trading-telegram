@@ -130,6 +130,8 @@ def analizar(estado):
                f"• Entradas que cumplían: {validas}\n"
                f"• Descartadas por necesitar más de {SL_PIPS} pips: {grandes}")
         estado["reporte"] = ahora.isoformat()
+        
+    print(f"OK | Precio: {precio:.2f} | Zonas: {len(zonas)} | Reporte en estado: {estado.get('reporte')}")
 
 if __name__ == "__main__":
     try:
