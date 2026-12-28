@@ -7,14 +7,11 @@ import requests
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 ESTADO = "estado.json"
+COL = ZoneInfo("America/Bogota")
 
-# nombre: (simbolo, valor_pip, decimales, sl_pips). El oro va primero.
-MERCADOS = {
-    "⭐ ORO (futuros)": ("GC=F", 0.10, 2, 40),
-    "EUR/USD": ("EURUSD=X", 0.0001, 5, 30),
-    "Nasdaq": ("NQ=F", 1.0, 2, 30),
-    "Bitcoin": ("BTC-USD", 1.0, 2, 30),
-}
+# Solo ORO: (simbolo, valor_pip, sl_pips)
+NOMBRE, SIMBOLO, PIP, SL_PIPS = "ORO (futuros)", "GC=F", 0.10, 40
+SL = SL_PIPS * PIP
 
 def enviar(msg):
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
@@ -23,11 +20,10 @@ def enviar(msg):
         raise RuntimeError(f"Telegram respondió {r.status_code}")
 
 def cerradas(df, minutos):
-    """Quita la vela que todavía se está formando."""
     limite = datetime.now(timezone.utc) - timedelta(minutes=minutos)
     return df[df.index <= limite]
 
-def zonas_fuertes(h1, ancho):
+def zonas_fuertes(h1):
     """Zonas donde el precio giró 2 o más veces (velas de 1 hora)."""
     giros = []
     for i in range(5, len(h1) - 5):
@@ -38,58 +34,84 @@ def zonas_fuertes(h1, ancho):
             giros.append(float(h1["Low"].iloc[i]))
     grupos = []
     for g in sorted(giros):
-        if grupos and g - grupos[-1][0] <= ancho:
+        if grupos and g - grupos[-1][0] <= SL:
             grupos[-1].append(g)
         else:
             grupos.append([g])
     return [sum(z) / len(z) for z in grupos if len(z) >= 2]
 
-def analizar(nombre, simbolo, pip, dec, sl_pips, estado):
-    t = yf.Ticker(simbolo)
-    h1 = cerradas(t.history(period="30d", interval="1h"), 60)
-    m5 = cerradas(t.history(period="5d", interval="5m"), 5)
-    if len(h1) < 50 or len(m5) < 3:
-        return
-    hora = m5.index[-1]
-    if datetime.now(timezone.utc) - hora > timedelta(minutes=45):
-        return  # mercado cerrado o datos viejos
-
-    previa, rechazo, confirma = (m5.iloc[i] for i in (-3, -2, -1))
-    sl_dist = sl_pips * pip
+def detectar(m5, i, zonas):
+    """Revisa si la vela i confirma un rechazo. Devuelve (dirección, zona, cabe_en_SL)."""
+    previa, rechazo, confirma = m5.iloc[i - 2], m5.iloc[i - 1], m5.iloc[i]
     precio = float(confirma["Close"])
     cuerpo = abs(rechazo["Close"] - rechazo["Open"])
-    mecha_abajo = min(rechazo["Open"], rechazo["Close"]) - rechazo["Low"]
-    mecha_arriba = rechazo["High"] - max(rechazo["Open"], rechazo["Close"])
-    envuelve_alza = (rechazo["Close"] > previa["Open"] and rechazo["Open"] <= previa["Close"]
-                     and previa["Close"] < previa["Open"])
-    envuelve_baja = (rechazo["Close"] < previa["Open"] and rechazo["Open"] >= previa["Close"]
-                     and previa["Close"] > previa["Open"])
+    abajo = min(rechazo["Open"], rechazo["Close"]) - rechazo["Low"]
+    arriba = rechazo["High"] - max(rechazo["Open"], rechazo["Close"])
+    env_alza = (previa["Close"] < previa["Open"] and rechazo["Close"] > previa["Open"]
+                and rechazo["Open"] <= previa["Close"])
+    env_baja = (previa["Close"] > previa["Open"] and rechazo["Close"] < previa["Open"]
+                and rechazo["Open"] >= previa["Close"])
+    for zona in zonas:
+        if (previa["Close"] > zona and rechazo["Low"] <= zona < rechazo["Close"]
+                and (abajo > cuerpo or env_alza) and precio > rechazo["Close"]):
+            return 1, zona, precio - rechazo["Low"] < SL
+        if (previa["Close"] < zona and rechazo["High"] >= zona > rechazo["Close"]
+                and (arriba > cuerpo or env_baja) and precio < rechazo["Close"]):
+            return -1, zona, rechazo["High"] - precio < SL
+    return 0, None, False
 
-    for zona in zonas_fuertes(h1, sl_dist):
-        compra = (previa["Close"] > zona and rechazo["Low"] <= zona < rechazo["Close"]
-                  and (mecha_abajo > cuerpo or envuelve_alza)
-                  and precio > rechazo["Close"]
-                  and precio - rechazo["Low"] < sl_dist)
-        venta = (previa["Close"] < zona and rechazo["High"] >= zona > rechazo["Close"]
-                 and (mecha_arriba > cuerpo or envuelve_baja)
-                 and precio < rechazo["Close"]
-                 and rechazo["High"] - precio < sl_dist)
-        if not (compra or venta):
-            continue
-        clave = f"{simbolo}-{'C' if compra else 'V'}"
-        ultima = estado.get(clave)
-        if ultima and hora - datetime.fromisoformat(ultima) < timedelta(hours=1):
-            return  # ya se avisó hace poco
-        d = 1 if compra else -1
-        hora_col = hora.astimezone(ZoneInfo("America/Bogota")).strftime("%H:%M")
-        enviar(f"{'🟢 COMPRA' if compra else '🔴 VENTA'} — {nombre}\n"
-               f"Zona: {zona:.{dec}f}\n"
-               f"Entrada: {precio:.{dec}f}\n"
-               f"SL: {precio - d * sl_dist:.{dec}f} ({sl_pips} pips)\n"
-               f"TP 1:3: {precio + d * sl_dist * 3:.{dec}f} ({sl_pips * 3} pips)\n"
-               f"Vela: {hora_col} COL. Confirma en tu gráfico antes de entrar.")
-        estado[clave] = hora.isoformat()
+def hora_col(t):
+    return t.astimezone(COL).strftime("%H:%M")
+
+def analizar(estado):
+    t = yf.Ticker(SIMBOLO)
+    h1 = cerradas(t.history(period="30d", interval="1h"), 60)
+    m5 = cerradas(t.history(period="5d", interval="5m"), 5)
+    if len(h1) < 50 or len(m5) < 10:
+        raise RuntimeError("Yahoo no entregó suficientes datos")
+    if datetime.now(timezone.utc) - m5.index[-1] > timedelta(minutes=45):
+        print("Mercado cerrado o datos viejos")
         return
+    zonas = zonas_fuertes(h1)
+    precio = float(m5["Close"].iloc[-1])
+    ahora = datetime.now(timezone.utc)
+
+    # Revisa las últimas 6 velas (30 min), no solo la última
+    for i in range(len(m5) - 6, len(m5)):
+        d, zona, cabe = detectar(m5, i, zonas)
+        if not d or not cabe:
+            continue
+        entrada = float(m5["Close"].iloc[i])
+        sl, tp = entrada - d * SL, entrada + d * SL * 3
+        despues = m5.iloc[i + 1:]
+        tocado = len(despues) and (despues["Low"].min() <= sl if d == 1
+                                   else despues["High"].max() >= sl)
+        if tocado or abs(precio - entrada) > SL / 2:
+            continue  # ya es tarde para entrar
+        clave = "C" if d == 1 else "V"
+        ultima = estado.get(clave)
+        if ultima and m5.index[i] - datetime.fromisoformat(ultima) < timedelta(hours=1):
+            continue
+        enviar(f"{'🟢 COMPRA' if d == 1 else '🔴 VENTA'} {NOMBRE}\n"
+               f"Zona: {zona:.2f}\nEntrada: {entrada:.2f}\nSL: {sl:.2f}\nTP 1:3: {tp:.2f}\n"
+               f"Vela: {hora_col(m5.index[i])} COL. Confirma en tu gráfico.")
+        estado[clave] = m5.index[i].isoformat()
+
+    # Reporte cada hora
+    ultimo = estado.get("reporte")
+    if not ultimo or ahora - datetime.fromisoformat(ultimo) >= timedelta(minutes=60):
+        hallazgos = [detectar(m5, i, zonas) for i in range(2, len(m5))]
+        validas = sum(1 for d, _, c in hallazgos if d and c)
+        grandes = sum(1 for d, _, c in hallazgos if d and not c)
+        abajo = max((z for z in zonas if z < precio), default=None)
+        arriba = min((z for z in zonas if z > precio), default=None)
+        fmt = lambda z: f"{z:.2f}" if z else "ninguna"
+        enviar(f"📊 Reporte {NOMBRE}\nPrecio: {precio:.2f} (vela {hora_col(m5.index[-1])} COL)\n"
+               f"Compra cerca: {fmt(abajo)}\nVenta cerca: {fmt(arriba)}\n"
+               f"Revisión de los últimos 5 días:\n"
+               f"• Entradas que cumplían: {validas}\n"
+               f"• Descartadas por necesitar más de {SL_PIPS} pips: {grandes}")
+        estado["reporte"] = ahora.isoformat()
 
 if __name__ == "__main__":
     try:
@@ -97,17 +119,13 @@ if __name__ == "__main__":
             estado = json.load(f)
     except (OSError, ValueError):
         estado = {}
-
-    ahora = datetime.now(ZoneInfo("America/Bogota"))
-    if ahora.hour >= 8 and estado.get("aviso") != str(ahora.date()):
-        enviar("✅ Bot activo. Prioridad: ORO.")
-        estado["aviso"] = str(ahora.date())
-
-    for nombre, datos in MERCADOS.items():
-        try:
-            analizar(nombre, *datos, estado)
-        except Exception as e:
-            print(f"Error en {nombre}: {e}")
-
+    fallo = None
+    try:
+        analizar(estado)
+    except Exception as e:
+        fallo = e
+        enviar(f"⚠️ El bot falló: {type(e).__name__}: {str(e)[:200]}")
     with open(ESTADO, "w") as f:
         json.dump(estado, f)
+    if fallo:
+        raise SystemExit(1)  # queda en rojo en Actions
