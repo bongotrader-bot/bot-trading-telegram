@@ -1,7 +1,7 @@
 import os, json
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-import yfinance as yf
+import pandas as pd
 import requests
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -9,8 +9,12 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 ESTADO = "estado.json"
 COL = ZoneInfo("America/Bogota")
 
-# Solo ORO: (simbolo, valor_pip, sl_pips)
-NOMBRE, SIMBOLO, PIP, SL_PIPS = "ORO (futuros)", "GC=F", 0.10, 40
+API_KEY = os.environ["TWELVE_API_KEY"]
+
+# ORO CFD (spot)
+NOMBRE, SIMBOLO, PIP, SL_PIPS = "ORO CFD (XAU/USD)", "XAU/USD", 0.10, 40
+# Si tu bróker marca distinto, pon aquí: precio del bróker - precio del bot
+AJUSTE = 0.0
 SL = SL_PIPS * PIP
 
 def enviar(msg):
@@ -22,6 +26,21 @@ def enviar(msg):
 def cerradas(df, minutos):
     limite = datetime.now(timezone.utc) - timedelta(minutes=minutos)
     return df[df.index <= limite]
+
+def velas(intervalo, cantidad):
+    try:
+        r = requests.get("https://api.twelvedata.com/time_series", timeout=20, params={
+            "symbol": SIMBOLO, "interval": intervalo, "outputsize": cantidad,
+            "timezone": "UTC", "apikey": API_KEY})
+        datos = r.json()
+    except Exception as e:  # sin mostrar la dirección, que lleva la clave
+        raise RuntimeError(f"Sin conexión con Twelve Data ({type(e).__name__})") from None
+    if "values" not in datos:
+        raise RuntimeError(f"Twelve Data: {datos.get('message', 'sin datos')}")
+    df = pd.DataFrame(datos["values"])
+    df.index = pd.to_datetime(df["datetime"], utc=True)
+    df = df.rename(columns=str.capitalize)[["Open", "High", "Low", "Close"]]
+    return df.astype(float).sort_index() + AJUSTE
 
 def zonas_fuertes(h1):
     """Zonas donde el precio giró 2 o más veces (velas de 1 hora)."""
@@ -64,11 +83,10 @@ def hora_col(t):
     return t.astimezone(COL).strftime("%H:%M")
 
 def analizar(estado):
-    t = yf.Ticker(SIMBOLO)
-    h1 = cerradas(t.history(period="30d", interval="1h"), 60)
-    m5 = cerradas(t.history(period="5d", interval="5m"), 5)
+    h1 = cerradas(velas("1h", 500), 60)
+    m5 = cerradas(velas("5min", 1440), 5)
     if len(h1) < 50 or len(m5) < 10:
-        raise RuntimeError("Yahoo no entregó suficientes datos")
+        raise RuntimeError("No llegaron suficientes datos")
     if datetime.now(timezone.utc) - m5.index[-1] > timedelta(minutes=45):
         print("Mercado cerrado o datos viejos")
         return
